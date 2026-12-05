@@ -11,15 +11,38 @@ Usage:
                                         [--min_free_gb 2.0] [--sleep-between 2]
 
 Requires: requests  (pip install requests)
+
+Environment variables (all optional except LLM_API_KEY):
+    LLM_API_KEY=sk-...            # required: local LLM lyric generator key
+    LLM_HOST=http://127.0.0.1:8082
+    LLM_MODEL=QWEN35-4B
+    LM_MODEL_PATH=acestep-5Hz-lm-1.7B
+    INFERENCE_STEPS=50
+    MODEL=acestep-v15-xl-sft
+    LLM_MAX_TOKENS=4000
+    LLM_TIMEOUT=300
+    VOCAL_LANGUAGE=en
 """
 import argparse
 import datetime
 import os
 import random
+import re
 import shutil
 import sys
 import time
 import requests
+
+# ---- config (env vars) ----
+LLM_HOST = os.environ.get("LLM_HOST", "http://127.0.0.1:8082")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "QWEN35-4B")
+LM_MODEL_PATH = os.environ.get("LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")
+INFERENCE_STEPS = int(os.environ.get("INFERENCE_STEPS", "50"))
+MODEL = os.environ.get("MODEL", "acestep-v15-xl-sft")
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "4000"))
+LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "300"))
+VOCAL_LANGUAGE = os.environ.get("VOCAL_LANGUAGE", "en")
 
 # ---- edit these ----
 PROMPT_POOL = [
@@ -315,8 +338,20 @@ PROMPT_POOL = [
 "triphop,moodypiano,sampledvocal,slowbeat,atmospheric",
 "ambientbass,deepsub,sparsemelody,introspective,spacious",
 ]
-MODEL = "acestep-v15-xl-sft"   # or "acestep-v15-xl-sft" if loaded acestep-v15-turbo
-INFERENCE_STEPS = 8           # turbo: 1-20 (recommended 8). base: 32-64
+# Music description pool (genre/style only). Used as the base prompt for the
+# LM composer to generate dynamic English lyrics + caption.
+SAMPLE_QUERY_POOL = [
+    "a dreamy lo-fi chill song about midnight study sessions",
+    "a nostalgic lo-fi jazz track about rain against a window",
+    "a warm lo-fi hip-hop beat about a quiet cozy evening",
+    "a mellow lo-fi chillhop tune about walking through autumn leaves",
+    "a dreamy lo-fi ambient song about floating under starlight",
+    "a soulful lo-fi song about old photographs and memories",
+    "a melancholic indie track about lost love and rainy cities",
+    "an energetic synthwave song about night driving through neon streets",
+    "a gentle acoustic ballad about grandmother's garden",
+    "a powerful anthem about overcoming adversity and rising up",
+]
 # ---------------------
 
 
@@ -334,20 +369,158 @@ def wait_for_health(session, host, port, timeout=60):
     raise SystemExit(f"ACE-Step API not reachable at {base} within {timeout}s")
 
 
-def submit(session, base, prompt, duration, model, inference_steps):
+def submit(session, base, prompt, duration, model, inference_steps,
+           lm_model_path, lyrics=""):
+    payload = {
+        "prompt": prompt,
+        "lyrics": lyrics,
+        "audio_duration": duration,
+        "model": model,
+        "inference_steps": inference_steps,
+        "thinking": True,
+        "vocal_language": VOCAL_LANGUAGE,
+    }
+    if lm_model_path:
+        payload["init_llm"] = True
+        payload["lm_model_path"] = lm_model_path
     resp = session.post(
         f"{base}/release_task",
-        json={
-            "prompt": prompt,
-            "audio_duration": duration,
-            "model": model,
-            "inference_steps": inference_steps,
-            "thinking": True,
-        },
+        json=payload,
         timeout=60,
     )
     resp.raise_for_status()
     return resp.json()["data"]["task_id"]
+
+
+def _llm_complete(system: str, user: str, timeout=LLM_TIMEOUT):
+    """Call the local LLM server (OpenAI-compatible); return assistant text.
+
+    Returns "" on any failure.
+    """
+    url = f"{LLM_HOST}/v1/chat/completions"
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": LLM_MAX_TOKENS,
+        "temperature": 0.8,
+        # FAST (QWEN35-4B) is a reasoning model that writes its real output
+        # inside a long reasoning_content stream and leaves `content` empty,
+        # which leaks "Thinking Process" text into the lyrics. Disable reasoning
+        # so the answer comes straight back in `content`.
+        "reasoning_effort": "none",
+    }
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code in (401, 403):
+            print(f"    [llm] key rejected (HTTP {resp.status_code})")
+            return ""
+        resp.raise_for_status()
+        data = resp.json()
+        choice = data["choices"][0]["message"]
+        # With reasoning disabled, the answer is in `content`. FAST-style models
+        # still sometimes return it in reasoning_content, so prefer that too.
+        reason = choice.get("reasoning_content", "") or ""
+        body = choice.get("content", "") or ""
+        text = reason if reason.strip() else body
+        return text.strip()
+    except requests.RequestException as e:
+        print(f"    [llm] request error: {e}")
+        return ""
+
+
+def _strip_reasoning(text: str) -> str:
+    """Return clean lyric lines from the model output.
+
+    With reasoning disabled (reasoning_effort=none) the model returns the
+    answer directly in `content`, so this just strips any stray section labels
+    or thinking artifacts that might still leak through.
+    """
+    import re
+    if not text:
+        return ""
+
+    def is_lyric_line(s: str) -> bool:
+        if not s:
+            return False
+        if re.match(r"^(V\d|Verse|Chorus|Bridge|Outro|Intro|Drop|Hook)\b",
+                    s, re.IGNORECASE):
+            return False
+        if re.match(r"^V\d:", s, re.IGNORECASE):
+            return False
+        if re.match(r"^\[.*\]$", s):  # [Verse] style tags
+            return False
+        if re.match(r"^\*.*\*$", s):  # lone "*...**" marker line
+            return False
+        if re.match(r'^"[^"]*"\.$', s):  # quoted sentence fragment
+            return False
+        if re.match(r"^\(.*\)$", s):  # (meta note) parenthetical line
+            return False
+        meta = ("Focus|Imagery|Goal|Lines|Tone|Style|Genre|Language|Draft|"
+                "Refine|Review|Structure|Constraint|Determine|Analyze|Step|"
+                "Drafting|Refining|Check|Reviewing|New|Final|Revised|Revision|"
+                "Clean|Polish|Draft lines|Check constraints|DO NOT|Do NOT|"
+                "NO section|Format:|Single blank|English only|Output ONLY|"
+                "Length:|Content:|Role:|Task:|Constraints|Style:|Language:|"
+                "Output:|Reasoning:|Thinking|Okay|Wait|Let's|Actually|But the|"
+                "So I|However|Usually|Re-reading|Looking at|Hypothesis")
+        if re.match(r"^(" + meta + r")\b", s, re.IGNORECASE):
+            return False
+        if re.match(r"^(\d+\.\s*)?[A-Za-z ]+:[ ]", s):  # "Key: value" echo
+            return False
+        return True
+
+    raw_lines = text.split("\n")
+    kept = [re.sub(r"^[*_]+\s*", "", r.strip()).rstrip("*:")
+            for r in raw_lines if is_lyric_line(r.strip())]
+    kept = [l for l in kept if l]
+    return "\n".join(kept).strip()
+
+
+def generate_english_lyrics_llm(music_prompt):
+    """Generate singable English lyrics from the music style prompt via local LLM.
+
+    The genre/style prompt (PROMPT_POOL entry) is fed directly to FAST so the
+    lyrics match the song's style, with a variety-boosting instruction so each
+    track's lyrics stay original and unexpected. Returns (caption, lyrics) or
+    raises SystemExit.
+    """
+    system = (
+        "Write song lyrics. Output ONLY the lyrics. No thinking. No explanation.\n"
+        "Write exactly 14 lyric lines: 6 lines, blank line, 6 lines, blank line, "
+        "2 lines.\n"
+        "No tags. No brackets. No asterisks. No section names. No 'Line 1' text.\n"
+        "Each line is one line of a song. English only.\n"
+        "Start with the first lyric line immediately. No intro.\n\n"
+        "Example format:\n"
+        "Sunlight dancing on the water\n"
+        "We're running free like the wind\n"
+        "Music carrying us together\n"
+        "This moment is the only thing\n"
+        "Real\n"
+        "Sing it loud, sing it true\n"
+        "Let the rhythm come through\n"
+        "Feel the beat inside your soul\n"
+        "Let the music take control\n"
+        "Higher now\n"
+        "We are one\n"
+        "Never done\n"
+        "So much more")
+    user = (f"Song style: {music_prompt}\n\n"
+            f"Write 14 new song lyric lines in this style. First line: ")
+    text = _llm_complete(system, user)
+    if not text:
+        raise SystemExit("No response from local LLM for lyrics")
+    lyrics = _strip_reasoning(text)
+    if not lyrics:
+        raise SystemExit("No lyric lines extracted from local LLM output")
+    return music_prompt, lyrics
 
 
 def poll(session, base, task_id, interval=3, timeout=900):
@@ -386,6 +559,29 @@ def free_space_gb(path):
     return shutil.disk_usage(path).free / 1e9
 
 
+def write_id3_tags(path, title, artist, album, date):
+    """Write ID3 tags to an mp3 using Mutagen (proper library, no byte hacking).
+
+    Sets TIT2 (title), TPE1 (artist), TALB (album), TRDA (date). Returns True
+    on success, False if the file could not be tagged.
+    """
+    try:
+        from mutagen.mp3 import MP3
+        from mutagen.id3 import ID3, TIT2, TPE1, TALB, TDRC
+        try:
+            audio = MP3(path)
+        except Exception:
+            audio = ID3(path)
+        audio["TIT2"] = TIT2(encoding=3, text=title)
+        audio["TPE1"] = TPE1(encoding=3, text=artist)
+        audio["TALB"] = TALB(encoding=3, text=album)
+        audio["TDRC"] = TDRC(encoding=3, text=date)
+        audio.save(path, v2_version=4)
+        return True
+    except Exception:
+        return False
+
+
 def cleanup_oldest(outdir, min_free_gb):
     files = sorted(
         (os.path.join(outdir, f) for f in os.listdir(outdir)
@@ -411,6 +607,14 @@ def main():
     ap.add_argument("--sleep-between", type=float, default=2.0)
     args = ap.parse_args()
 
+    if not LLM_API_KEY:
+        print("ERROR: LLM_API_KEY is not set.", file=sys.stderr)
+        print("Create a .env file with at least:", file=sys.stderr)
+        print("  LLM_API_KEY=sk-your-key-here", file=sys.stderr)
+        print("LLM_HOST, LLM_MODEL, and LM_MODEL_PATH can also be set there.",
+              file=sys.stderr)
+        sys.exit(1)
+
     os.makedirs(args.outdir, exist_ok=True)
     session = requests.Session()
     base = wait_for_health(session, args.host, args.port)
@@ -421,13 +625,21 @@ def main():
     count = 0
     try:
         while True:
-            prompt = random.choice(PROMPT_POOL)
             count += 1
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            print(f"\n[{count}] Submitting: {prompt} (target {args.duration}s)")
+            # Get English lyrics from the FAST local LLM first, then submit
+            # to the music API with them. The genre/style prompt drives the
+            # song; the same style also gives FAST a theme to match the lyrics.
+            music_prompt = random.choice(PROMPT_POOL)
+            caption, lyrics = generate_english_lyrics_llm(music_prompt)
+            print(f"\n[{count}] Submitting [vocal]: {music_prompt[:80]} "
+                  f"(target {args.duration}s) (English lyrics confirmed)")
+            print(f"  lyrics:\n" +
+                  "\n".join(f"    {line}" for line in lyrics.split("\n")))
             try:
-                task_id = submit(session, base, prompt, args.duration,
-                                 MODEL, INFERENCE_STEPS)
+                task_id = submit(session, base, caption, args.duration,
+                                 MODEL, INFERENCE_STEPS, LM_MODEL_PATH,
+                                 lyrics)
                 result = poll(session, base, task_id)
                 file_url = result.get("file", "")
                 metas = result.get("metas", {})
@@ -436,6 +648,13 @@ def main():
                 out_path = os.path.join(args.outdir, f"lofi_{stamp}.mp3")
                 download(session, base, file_url, out_path)
                 size_mb = os.path.getsize(out_path) / 1e6
+                # Write mp3 tags from the result metadata when available.
+                tag_title = caption
+                tag_artist = "ACE Step RMCCURDY.COM"
+                tag_album = metas.get("album") or "AceStep Session"
+                if write_id3_tags(out_path, tag_title, tag_artist,
+                                  tag_album, stamp[:4]):
+                    print(f"  tagged: title='{tag_title}' artist='{tag_artist}'")
                 print(f"  saved -> {out_path} ({size_mb:.2f} MB) "
                       f"actual_duration={actual_dur}s")
 
@@ -443,7 +662,7 @@ def main():
                     print(f"Low disk ({free_space_gb(args.outdir):.1f} GB), "
                           f"cleaning oldest files...")
                     cleanup_oldest(args.outdir, args.min_free_gb)
-            except (requests.RequestException, SystemExit) as e:
+            except requests.RequestException as e:
                 print(f"  ERROR: {e}. Retrying in 5s...")
                 time.sleep(5)
             time.sleep(args.sleep_between)
